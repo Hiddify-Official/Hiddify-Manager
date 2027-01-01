@@ -45,25 +45,34 @@ function add_tor_repo() {
         return 1
     fi
     install -d -m 0755 /usr/share/keyrings
-    gpg --batch --yes --dearmor -o "$TOR_KEYRING" "$key" && chmod 644 "$TOR_KEYRING" || { rm -f "$key"; return 1; }
-    rm -f "$key"
+    # Only the key of that fingerprint, whatever else the file holds
+    local home
+    home=$(mktemp -d) || { rm -f "$key"; return 1; }
+    gpg --batch --quiet --homedir "$home" --import "$key" 2>/dev/null &&
+        gpg --batch --yes --homedir "$home" -o "$TOR_KEYRING" --export "$TOR_KEY_FINGERPRINT" && [ -s "$TOR_KEYRING" ] && chmod 644 "$TOR_KEYRING"
+    local code=$?
+    gpgconf --homedir "$home" --kill all 2>/dev/null
+    rm -rf "$home" "$key"
+    [ $code == 0 ] || return 1
     echo "deb [arch=$(dpkg --print-architecture) signed-by=$TOR_KEYRING] https://deb.torproject.org/torproject.org $codename main" >"$TOR_LIST"
     # Only this list: a broken list of another program must not stop Tor
     with_lock apt apt-get -o DPkg::Lock::Timeout=900 -o APT::Update::Error-Mode=any update -qq \
         -o Dir::Etc::sourcelist="$TOR_LIST" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
 }
 
-tor_ver=$(dpkg-query -W -f='${Version}' tor 2>/dev/null || true)
+# Only an installed one: a removed package still has a version
+tor_ver=$(dpkg-query -W -f='${db:Status-Abbrev} ${Version}' tor 2>/dev/null | awk '$1 == "ii" {print $2}')
 if [ -z "$tor_ver" ] || ! dpkg --compare-versions "$tor_ver" ge "$TOR_MIN_VERSION"; then
     echo "Installing Tor (>= ${TOR_MIN_VERSION}) from deb.torproject.org; installed: ${tor_ver:-none}"
+    old_list=$(cat "$TOR_LIST" 2>/dev/null)
     if add_tor_repo &&
         with_lock apt apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends tor deb.torproject.org-keyring; then
         # Ubuntu's automatic security updates do not cover other repositories unless they are listed
         echo 'Unattended-Upgrade::Origins-Pattern { "origin=TorProject"; };' >/etc/apt/apt.conf.d/52hiddify-tor
     else
-        # No access to torproject.org, or no build for this system: never leave a list that breaks `apt-get update`
+        # No access to torproject.org, or no build for this system: leave no new list that breaks `apt-get update`, and keep one that was there
         echo "Tor's repository is not usable here; keeping the system's own Tor package"
-        rm -f "$TOR_LIST"
+        if [ -n "$old_list" ]; then echo "$old_list" >"$TOR_LIST"; else rm -f "$TOR_LIST"; fi
         install_package tor
     fi
 fi
